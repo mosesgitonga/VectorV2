@@ -42,7 +42,10 @@ defmodule VectorWeb.Endpoint do
     param_key: "request_logger",
     cookie_key: "request_logger"
 
-  plug CORSPlug
+  # Origin must be a function, not a plain list: this plug is initialised at
+  # compile time in prod, so a list would freeze at its build-time value and
+  # ignore ALLOWED_ORIGINS. See VectorWeb.Cors.
+  plug CORSPlug, origin: &VectorWeb.Cors.allowed_origins/0
   plug Plug.RequestId
   plug Plug.Telemetry, event_prefix: [:phoenix, :endpoint]
 

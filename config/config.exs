@@ -38,9 +38,10 @@ config :ueberauth, Ueberauth.Strategy.Google.OAuth,
 # Swoosh email
 config :vector, Vector.Mailer, adapter: Swoosh.Adapters.SMTP
 
-# CORS — overridden per environment in runtime.exs (prod) or dev.exs
+# CORS. The origin list is NOT set here: it comes from VectorWeb.Cors, which
+# the endpoint calls per request so that prod can drive it from
+# ALLOWED_ORIGINS. Everything below is fixed, so compile-time init is fine.
 config :cors_plug,
-  origin: "*",
   max_age: 86_400,
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
   headers: ["Authorization", "Content-Type", "Accept", "Origin"]

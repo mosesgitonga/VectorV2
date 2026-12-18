@@ -92,9 +92,8 @@ if config_env() == :prod do
     tls: :always,
     auth: :always
 
-  config :cors_plug,
-    origin: allowed_origins,
-    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    headers: ["Authorization", "Content-Type", "Accept", "Origin"],
-    max_age: 86400
+  # Read per request by VectorWeb.Cors. Setting `config :cors_plug, origin:`
+  # here would do nothing — CORSPlug reads that only in its `init/1`, which
+  # already ran at compile time.
+  config :vector, :allowed_origins, allowed_origins
 end
