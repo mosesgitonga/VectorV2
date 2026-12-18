@@ -71,6 +71,17 @@ defmodule Vector.Games.GameServer do
   def init(session_id) do
     session = Games.get_session!(session_id)
 
+    # Never resurrect a game that is already over. A finished or abandoned
+    # session must not accept moves, clocks or resignations again — otherwise
+    # rejoining its channel after a restart reopens a settled game.
+    if session.status != "active" do
+      {:stop, :session_not_active}
+    else
+      {:ok, build_state(session_id, session), @idle_stop_ms}
+    end
+  end
+
+  defp build_state(session_id, session) do
     state = %{
       session_id: session_id,
       game_type: session.game_type,
@@ -89,9 +100,10 @@ defmodule Vector.Games.GameServer do
       finished: false,
     }
 
-    # White moves first — start the per-move clock now
-    state = schedule_move_timer(state, "white")
-    {:ok, state, @idle_stop_ms}
+    # Start the per-move clock for whoever is actually to move. On a fresh game
+    # that is white; on a process restarted mid-game it is the stored turn, so
+    # the side on move does not inherit the other's clock.
+    schedule_move_timer(state, session.state["current_turn"] || "white")
   end
 
   # ── Synchronous calls ──────────────────────────────────────────────────────
@@ -149,11 +161,32 @@ defmodule Vector.Games.GameServer do
 
   @impl true
   def handle_call({:resign, player_id}, _from, state) do
-    cancel_timer(state.move_timer_ref)
-    winner_id = other_player(player_id, state)
-    result    = player_result(winner_id, state)
-    Games.finish_game(state.session_id, winner_id, result, "resign")
-    {:reply, {:ok, %{result: result, winner_id: winner_id, reason: "resign"}}, %{state | finished: true}}
+    cond do
+      # Without this guard the loser could resign again after the game was over
+      # and hand the winner a second prize — repeatedly, since a finished game's
+      # process stays alive. `Games.finish_game/4` is the matching DB-level
+      # guard for the case where this process restarted and lost its flag.
+      state.finished ->
+        {:reply, {:error, :game_already_over}, state}
+
+      not player?(state, player_id) ->
+        {:reply, {:error, :not_a_player}, state}
+
+      true ->
+        cancel_timer(state.move_timer_ref)
+        winner_id = other_player(player_id, state)
+        result = player_result(winner_id, state)
+        finished_state = %{state | finished: true, move_timer_ref: nil}
+
+        case Games.finish_game(state.session_id, winner_id, result, "resign") do
+          {:ok, _session} ->
+            {:reply, {:ok, %{result: result, winner_id: winner_id, reason: "resign"}},
+             finished_state}
+
+          {:error, :already_finished} ->
+            {:reply, {:error, :game_already_over}, finished_state}
+        end
+    end
   end
 
   # ── Asynchronous casts ─────────────────────────────────────────────────────
@@ -365,6 +398,9 @@ defmodule Vector.Games.GameServer do
   end
 
   # ── Colour / player helpers ────────────────────────────────────────────────
+
+  defp player?(%{player_one_id: p1, player_two_id: p2}, player_id),
+    do: player_id == p1 or player_id == p2
 
   defp get_player_color(%{player_one_id: p1, player_two_id: p2}, player_id) do
     cond do

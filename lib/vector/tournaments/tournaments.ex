@@ -130,50 +130,72 @@ defmodule Vector.Tournaments do
     end
   end
 
+  @doc """
+  Join a pending tournament, paying the entry fee from the player's wallet.
+
+  Every check that decides whether the seat may be taken — status, capacity,
+  double-join, balance — runs inside the transaction against a `FOR UPDATE`
+  snapshot of the tournament row. The struct the caller passes in is only used
+  for its id: by the time a request reaches here the row may already have been
+  cancelled or filled by someone else, and acting on that stale copy is what let
+  a cancel-vs-join race refund both players while their game ran on.
+
+  Rows are always locked tournament-then-user, matching `cancel_tournament/1`
+  and `confirm_payment_and_start/1`, so these paths cannot deadlock each other.
+  """
   def join_tournament(tournament, user) do
+    # Cheap pre-checks on the player (not the contended row) — fail fast with a
+    # useful message before taking any lock. Re-checked under the lock below.
     cond do
-      tournament.status != "pending" ->
-        {:error, :tournament_not_open}
-
-      participant_count(tournament.id) >= tournament.max_players ->
-        {:error, :tournament_full}
-
-      already_participant?(tournament.id, user.id) ->
-        {:error, :already_joined}
-
       has_active_game?(user.id) ->
         {:error, :active_game_in_progress}
 
-      # Enforce joiner's stake limit
       match?({:error, _}, RankService.check_stake_limit(user, tournament.game_type, tournament.entry_fee)) ->
-        {:error, {:stake_limit_exceeded,
-                  elem(RankService.check_stake_limit(user, tournament.game_type, tournament.entry_fee), 1)}}
+        {:error,
+         {:stake_limit_exceeded,
+          elem(RankService.check_stake_limit(user, tournament.game_type, tournament.entry_fee), 1)}}
 
       true ->
         result =
           Repo.transaction(fn ->
+            fresh_tournament = lock_tournament!(tournament.id)
+
             fresh_user =
               from(u in User, where: u.id == ^user.id, lock: "FOR UPDATE")
               |> Repo.one!()
 
-            if Decimal.lt?(fresh_user.balance, tournament.entry_fee) do
-              Repo.rollback(:insufficient_balance)
-            end
+            cond do
+              fresh_tournament.status != "pending" ->
+                Repo.rollback(:tournament_not_open)
 
-            # Recalculate platform cut using the lower of both players' ranks
-            creator = Vector.Accounts.get_user!(tournament.creator_id)
-            final_cut = RankService.tournament_platform_cut(creator, fresh_user, tournament.game_type)
+              participant_count(fresh_tournament.id) >= fresh_tournament.max_players ->
+                Repo.rollback(:tournament_full)
 
-            with {:ok, _participant} <- add_participant(tournament, fresh_user),
-                 {:ok, _tx} <- Payments.deduct_entry_fee(fresh_user, tournament),
-                 {:ok, _} <- update_prize_pool(tournament),
-                 {:ok, _t} <- tournament
-                              |> Tournament.update_platform_cut_changeset(final_cut)
-                              |> Repo.update() do
-              updated_user = Vector.Accounts.get_user!(user.id)
-              {tournament, updated_user}
-            else
-              {:error, reason} -> Repo.rollback(reason)
+              already_participant?(fresh_tournament.id, fresh_user.id) ->
+                Repo.rollback(:already_joined)
+
+              Decimal.lt?(fresh_user.balance, fresh_tournament.entry_fee) ->
+                Repo.rollback(:insufficient_balance)
+
+              true ->
+                # Recalculate platform cut using the lower of both players' ranks
+                creator = Vector.Accounts.get_user!(fresh_tournament.creator_id)
+
+                final_cut =
+                  RankService.tournament_platform_cut(creator, fresh_user, fresh_tournament.game_type)
+
+                with {:ok, _participant} <- add_participant(fresh_tournament, fresh_user),
+                     {:ok, _tx} <- Payments.deduct_entry_fee(fresh_user, fresh_tournament),
+                     {:ok, _} <- update_prize_pool(fresh_tournament),
+                     {:ok, _t} <-
+                       fresh_tournament
+                       |> Tournament.update_platform_cut_changeset(final_cut)
+                       |> Repo.update() do
+                  updated_user = Vector.Accounts.get_user!(user.id)
+                  {fresh_tournament, updated_user}
+                else
+                  {:error, reason} -> Repo.rollback(reason)
+                end
             end
           end)
 
@@ -190,14 +212,17 @@ defmodule Vector.Tournaments do
     end
   end
 
+  # Serialises everything that can change a tournament's seats or status.
+  defp lock_tournament!(tournament_id) do
+    from(t in Tournament, where: t.id == ^tournament_id, lock: "FOR UPDATE")
+    |> Repo.one!()
+  end
+
   def confirm_payment_and_start(tournament_id) do
     # Phase 1: all DB work under a FOR UPDATE lock so two concurrent callers
     # cannot both pass the status check and create duplicate game sessions.
     result = Repo.transaction(fn ->
-      tournament =
-        from(t in Tournament, where: t.id == ^tournament_id, lock: "FOR UPDATE")
-        |> Repo.one!()
-
+      tournament = lock_tournament!(tournament_id)
       paid_count = paid_participant_count(tournament_id)
 
       cond do
@@ -262,69 +287,104 @@ defmodule Vector.Tournaments do
     end
   end
 
+  @doc """
+  Settle a tournament once its game session has finished.
+
+  The `"active"` → `"finished"` transition is a single conditional UPDATE, so
+  exactly one caller can ever settle a given tournament. Anything that reaches
+  here a second time — a resign pushed after the game is over, a timer firing in
+  a GameServer that was restarted on a finished session, a replayed websocket
+  frame — finds the row already finished and returns `{:error, :already_settled}`
+  without paying a second prize or awarding ELO twice.
+
+  Settlement is deliberately *not* wrapped around the payout: the status change
+  is committed first, so a failed payment can never leave a tournament stuck in
+  "active" (which would also pin both players out of new games).
+  """
   def on_game_finished(session) do
-    # Update ELO and rank for both players in a separate Task so it doesn't
-    # block or affect the prize payout transaction.
-    Task.start(fn -> RankService.update_rank_after_game(session) end)
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+    winner_id = session.winner_id
 
-    tournament = get_tournament!(session.tournament_id)
-    winner_id  = session.winner_id
+    {count, rows} =
+      Tournament
+      |> where([t], t.id == ^session.tournament_id and t.status == "active")
+      |> select([t], t)
+      |> Repo.update_all(
+        set: [status: "finished", winner_id: winner_id, finished_at: now, updated_at: now]
+      )
 
-    if winner_id do
-      # Step 1: Mark the tournament finished in its own transaction.
-      # This is committed regardless of what happens in step 2, so a payment
-      # failure can never leave the tournament permanently stuck in "active."
-      case Repo.transaction(fn ->
-        with {:ok, t} <- tournament |> Tournament.finish_changeset(winner_id) |> Repo.update() do
-          t
-        else
-          {:error, reason} -> Repo.rollback(reason)
-        end
-      end) do
-        {:ok, finished_tournament} ->
-          # Step 2: Pay the winner in a separate transaction.
-          prize = Tournament.prize_amount(finished_tournament)
-          case Payments.pay_winner(winner_id, finished_tournament, prize) do
-            {:ok, _} ->
-              Task.start(fn -> Notifications.send_game_result_email(finished_tournament, winner_id) end)
-            {:error, reason} ->
-              Logger.error("Prize payment failed after tournament finished",
-                tournament_id: finished_tournament.id, reason: inspect(reason))
-          end
-          {:ok, finished_tournament}
+    case {count, rows} do
+      {0, _} ->
+        Logger.warning("Ignoring duplicate settlement",
+          tournament_id: session.tournament_id,
+          session_id: session.id
+        )
 
-        {:error, _} = err ->
-          err
-      end
-    else
-      # Draw (stalemate or mutual-AFK) — mark finished then refund 90% to each
-      # player; the platform keeps 20% of the pot. Separate transactions so a
-      # refund failure can't leave the tournament stuck.
-      case Repo.transaction(fn ->
-        with {:ok, updated} <- tournament |> Tournament.finish_changeset(nil) |> Repo.update() do
-          updated
-        else
-          {:error, reason} -> Repo.rollback(reason)
-        end
-      end) do
-        {:ok, finished} ->
-          case Payments.refund_tournament_participants(finished, Decimal.new("0.90")) do
-            {:ok, _} -> :ok
-            {:error, reason} ->
-              Logger.error("Refund failed after draw",
-                tournament_id: finished.id, reason: inspect(reason))
-          end
-          {:ok, finished}
+        {:error, :already_settled}
 
-        {:error, _} = err ->
-          err
-      end
+      {1, [tournament]} ->
+        # Ranking is part of settlement, so it runs exactly once too.
+        Task.start(fn -> RankService.update_rank_after_game(session) end)
+        settle_prize(tournament, winner_id)
+        {:ok, tournament}
     end
   end
 
+  # Draw (stalemate or mutual AFK): refund 90% of each entry fee. The platform
+  # keeps the remaining 10% of the pot.
+  defp settle_prize(tournament, nil) do
+    case Payments.refund_tournament_participants(tournament, Decimal.new("0.90")) do
+      {:ok, _} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.error("Refund failed after draw",
+          tournament_id: tournament.id,
+          reason: inspect(reason)
+        )
+
+        :error
+    end
+  end
+
+  defp settle_prize(tournament, winner_id) do
+    case Payments.pay_winner(winner_id, tournament, Tournament.prize_amount(tournament)) do
+      {:ok, _} ->
+        # The struct from the settlement UPDATE carries no associations, and the
+        # result email walks participants and their users — so reload it there.
+        Task.start(fn ->
+          Notifications.send_game_result_email(get_tournament!(tournament.id), winner_id)
+        end)
+
+        :ok
+
+      {:error, reason} ->
+        Logger.error("Prize payment failed after tournament finished",
+          tournament_id: tournament.id,
+          reason: inspect(reason)
+        )
+
+        :error
+    end
+  end
+
+  @doc """
+  Cancel a pending tournament and refund every entry fee in full.
+
+  The row is locked and its status re-checked inside the transaction, so a
+  cancel can never run against a tournament that another request has already
+  filled and started. Without that check, a cancel racing a join refunds both
+  players while their game runs on — and the winner is still paid.
+  """
   def cancel_tournament(tournament) do
     Repo.transaction(fn ->
-      with {:ok, updated} <- tournament |> Tournament.cancel_changeset() |> Repo.update(),
+      fresh = lock_tournament!(tournament.id)
+
+      if fresh.status != "pending" do
+        Repo.rollback(:tournament_not_open)
+      end
+
+      with {:ok, updated} <- fresh |> Tournament.cancel_changeset() |> Repo.update(),
            {:ok, _} <- Payments.refund_tournament_participants(updated) do
         updated
       else

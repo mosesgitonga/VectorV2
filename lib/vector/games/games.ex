@@ -51,26 +51,59 @@ defmodule Vector.Games do
     |> Repo.update()
   end
 
-  def finish_game(session_id, winner_id, result, reason \\ nil) do
-    session = get_session!(session_id)
+  @doc """
+  Finish an active session and settle its tournament.
 
-    with {:ok, session} <-
-           session
-           |> GameSession.finish_changeset(winner_id, result, reason)
-           |> Repo.update() do
-      Vector.Tournaments.on_game_finished(session)
-      {:ok, session}
+  The status transition is a conditional UPDATE (`"active"` → `"finished"`), so
+  only the first caller ever wins the race. Any later attempt to finish the same
+  session — a resign submitted after the game is over, a stale timer in a
+  restarted GameServer, a replayed websocket frame — returns
+  `{:error, :already_finished}` and never settles (or pays out) a second time.
+  """
+  def finish_game(session_id, winner_id, result, reason \\ nil) do
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+    {count, rows} =
+      GameSession
+      |> where([gs], gs.id == ^session_id and gs.status == "active")
+      |> select([gs], gs)
+      |> Repo.update_all(
+        set: [
+          status: "finished",
+          winner_id: winner_id,
+          result: result,
+          result_reason: reason,
+          current_turn: nil,
+          finished_at: now,
+          updated_at: now
+        ]
+      )
+
+    case {count, rows} do
+      {1, [session]} ->
+        Vector.Tournaments.on_game_finished(session)
+        {:ok, session}
+
+      {0, _} ->
+        {:error, :already_finished}
     end
   end
 
-  def abandon_game(session_id) do
-    case get_session(session_id) do
-      nil ->
-        :ok
+  @doc """
+  Abandon an active session (both players vanished before a result).
 
-      session ->
-        session |> GameSession.abandon_changeset() |> Repo.update()
-    end
+  Conditional on `status = "active"` for the same reason as `finish_game/4`: a
+  session that already finished must keep its result and its payout.
+  """
+  def abandon_game(session_id) do
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+    {count, _} =
+      GameSession
+      |> where([gs], gs.id == ^session_id and gs.status == "active")
+      |> Repo.update_all(set: [status: "abandoned", finished_at: now, updated_at: now])
+
+    if count == 1, do: :ok, else: {:error, :already_finished}
   end
 
   defp initial_state_for("chess"), do: ChessBoard.initial_state()

@@ -31,22 +31,31 @@ defmodule VectorWeb.GameChannel do
     # relayed to the client by the {event, payload} handle_info clauses below.
     Phoenix.PubSub.subscribe(Vector.PubSub, "game_events:#{session_id}")
 
-    # Ensure the GameServer is running — it may not be if the server restarted
-    # or if the session was created and committed without starting the process.
-    Vector.Games.GameSupervisor.start_game(session_id)
-
-    GameServer.player_connected(session_id, user_id)
-
-    case GameServer.get_state(session_id) do
-      {:ok, state} ->
-        push(socket, "game_state", %{
-          state:        state.game_state,
-          timing:       state.timing,
-          move_history: (state.session.move_history || []),
-        })
-
-      _ ->
+    case Games.get_session(session_id) do
+      nil ->
         :ok
+
+      %{status: "active"} = session ->
+        # Ensure the GameServer is running — it may not be if the node restarted.
+        Vector.Games.GameSupervisor.start_game(session_id)
+        GameServer.player_connected(session_id, user_id)
+
+        case safe_call(fn -> GameServer.get_state(session_id) end) do
+          {:ok, state} ->
+            push(socket, "game_state", %{
+              state: state.game_state,
+              timing: state.timing,
+              move_history: state.session.move_history || []
+            })
+
+          {:error, _} ->
+            push_stored_state(socket, session)
+        end
+
+      session ->
+        # Finished or abandoned: replay what was stored. Starting a server here
+        # would reopen a settled game, letting its result be played out twice.
+        push_stored_state(socket, session)
     end
 
     {:noreply, socket}
@@ -70,16 +79,16 @@ defmodule VectorWeb.GameChannel do
     session_id = socket.assigns.session_id
     user_id = socket.assigns.current_user.id
 
-    case GameServer.make_move(session_id, user_id, move) do
+    case safe_call(fn -> GameServer.make_move(session_id, user_id, move) end) do
       {:ok, result} ->
         broadcast!(socket, "move_made", %{
-          move:     move,
-          state:    result.state,
+          move: move,
+          state: result.state,
           game_over: result.game_over,
-          result:   Map.get(result, :result),
-          reason:   Map.get(result, :reason),
+          result: Map.get(result, :result),
+          reason: Map.get(result, :reason),
           winner_id: Map.get(result, :winner_id),
-          timing:   Map.get(result, :timing),
+          timing: Map.get(result, :timing)
         })
 
         {:reply, {:ok, result}, socket}
@@ -94,7 +103,7 @@ defmodule VectorWeb.GameChannel do
     session_id = socket.assigns.session_id
     user_id = socket.assigns.current_user.id
 
-    case GameServer.resign(session_id, user_id) do
+    case safe_call(fn -> GameServer.resign(session_id, user_id) end) do
       {:ok, result} ->
         broadcast!(socket, "game_over", result)
         {:reply, {:ok, result}, socket}
@@ -119,6 +128,29 @@ defmodule VectorWeb.GameChannel do
     end
 
     :ok
+  end
+
+  # ── Private ────────────────────────────────────────────────────────────────
+
+  # A GameServer is legitimately absent for a finished, abandoned or
+  # idle-stopped game. A bare GenServer.call would exit and take the socket
+  # down with it, so the client would see a reconnect loop instead of an error.
+  defp safe_call(fun) do
+    fun.()
+  catch
+    :exit, _ -> {:error, :game_unavailable}
+  end
+
+  defp push_stored_state(socket, session) do
+    push(socket, "game_state", %{
+      state: session.state,
+      timing: nil,
+      move_history: session.move_history || [],
+      status: session.status,
+      result: session.result,
+      result_reason: session.result_reason,
+      winner_id: session.winner_id
+    })
   end
 
   defp player_in_session?(session, user_id) do

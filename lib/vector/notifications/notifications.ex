@@ -23,12 +23,16 @@ defmodule Vector.Notifications do
   end
 
   def send_game_started_email(tournament) do
-    session = List.first(Vector.Games.list_sessions_for_tournament(tournament.id))
+    # Callers hand us whatever struct they had — often one straight from an
+    # UPDATE, with no associations loaded — so load the participants here
+    # rather than walking an %Ecto.Association.NotLoaded{}.
+    loaded = Vector.Tournaments.get_tournament!(tournament.id)
+    session = List.first(Vector.Games.list_sessions_for_tournament(loaded.id))
 
     if session do
-      for participant <- tournament.participants do
+      for participant <- loaded.participants do
         user = participant.user
-        user |> Emails.game_started_email(tournament, session.id) |> Mailer.deliver()
+        user |> Emails.game_started_email(loaded, session.id) |> Mailer.deliver()
       end
     end
   end
