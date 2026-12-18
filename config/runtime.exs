@@ -57,15 +57,31 @@ if config_env() == :prod do
   frontend_url_for_check =
     System.get_env("FRONTEND_URL") || raise "environment variable FRONTEND_URL is missing."
 
+  # Origins allowed to open sockets and make cross-origin calls.
+  #
+  # FRONTEND_URL stays a single canonical URL because it is also what email
+  # links and the OAuth redirect are built from. The host may still serve the
+  # app under more than one origin (Vercel assigns several aliases per
+  # project), and an origin missing from this list has its WebSocket upgrade
+  # rejected — which phoenix.js retries forever, so anything waiting on
+  # presence hangs. Set ALLOWED_ORIGINS to a comma-separated list to cover
+  # every alias; it defaults to FRONTEND_URL alone.
+  allowed_origins =
+    (System.get_env("ALLOWED_ORIGINS") || frontend_url_for_check)
+    |> String.split(",")
+    |> Enum.map(&String.trim/1)
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.uniq()
+
   config :vector, :dns_cluster_query, System.get_env("DNS_CLUSTER_QUERY")
 
   config :vector, VectorWeb.Endpoint,
     url: [host: host, port: 443, scheme: "https"],
     http: [ip: {0, 0, 0, 0, 0, 0, 0, 0}],
     secret_key_base: secret_key_base,
-    # Allow WebSocket connections from the frontend origin.
+    # Allow WebSocket connections from the frontend origins.
     # Without this Phoenix rejects connections from a different host.
-    check_origin: [frontend_url_for_check, "http://localhost:3000", "http://localhost:4000"]
+    check_origin: allowed_origins ++ ["http://localhost:3000", "http://localhost:4000"]
 
   config :vector, Vector.Mailer,
     adapter: Swoosh.Adapters.SMTP,
@@ -76,12 +92,8 @@ if config_env() == :prod do
     tls: :always,
     auth: :always
 
-  frontend_url =
-    System.get_env("FRONTEND_URL") ||
-      raise "environment variable FRONTEND_URL is missing."
-
   config :cors_plug,
-    origin: [frontend_url],
+    origin: allowed_origins,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     headers: ["Authorization", "Content-Type", "Accept", "Origin"],
     max_age: 86400
