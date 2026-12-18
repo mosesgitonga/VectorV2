@@ -25,3 +25,8 @@ erl_crash.dump
 # Ignore package tarball (built via "mix hex.build").
 vector-*.tar
 
+
+# Local secrets — never commit (the deploy host keeps a real one at /opt/vector/.env).
+.env
+.env.*
+!.env.example
